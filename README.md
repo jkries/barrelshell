@@ -313,6 +313,19 @@ after successful execution. Existing recurring tasks without expiration
 are retained. See **[pulse-guide.md](pulse-guide.md)** for examples, approval rules,
 retry behavior, and upgrade instructions.
 
+## When a request fails
+
+BarrelShell retries a transient Ollama failure once, without rerunning the
+turn or replaying any tool calls. If it still can't finish, Telegram or the
+dashboard shows a short explanation, a suggested check for Ollama errors,
+and a reference like `Ref: a1b2c3d4e5f6`. Search `agent_log.jsonl` for that
+reference to find the error type and code location.
+
+When a tool crashes, the model gets a safe summary of that specific failure
+so it can try another approach or explain what stopped it. This doesn't give
+the model access to the raw log, other chats, or exception messages. A failed
+tool may have already made changes; verify those before repeating the request.
+
 ## Hardware
 
 What matters is instruction-following, not encyclopedic knowledge.

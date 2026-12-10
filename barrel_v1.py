@@ -39,12 +39,16 @@ import sys
 import threading
 import time
 import random
+from contextlib import contextmanager
 from datetime import datetime, date, timedelta
+from traceback import walk_tb
+from uuid import uuid4
 from html.parser import HTMLParser
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+import httpx
 import ollama
 import requests
 from croniter import croniter
@@ -183,6 +187,93 @@ def log_event(event: str, **data) -> None:
             f.write(encoded + "\n")
     except OSError as e:
         print(f"log write failed: {e}")
+
+def _failure(event: str, chat_id: int, exc: Exception, summary: str,
+             **data) -> dict:
+    """Log the failure and share only its curated summary, not the raw log.
+
+    Exception strings can contain credentials, paths or hostile input. Keep
+    the exception type and innermost code location local for troubleshooting.
+    """
+    location = None
+    for frame, lineno in walk_tb(exc.__traceback__):
+        code = frame.f_code
+        location = f"{os.path.basename(code.co_filename)}:{lineno} ({code.co_name})"
+    diagnostic = {"reference": uuid4().hex[:12], "summary": summary}
+    log_event(event, chat_id=chat_id, **diagnostic,
+              exception_type=type(exc).__name__, location=location, **data)
+    return diagnostic
+
+
+class _InferenceFailure(Exception):
+    """Inference failed after any permitted retry; contains only safe text."""
+
+
+def _inference(chat_id: int, phase: str, *, prior_actions=False, **kwargs):
+    # Only replay a single Ollama request, never the entire turn. Ollama
+    # returns text here; tool execution happens outside this retry loop.
+    for attempt in (1, 2):
+        try:
+            return model_chat(**kwargs)
+        except (ConnectionError, TimeoutError, httpx.RequestError, ollama.ResponseError) as exc:
+            status = exc.status_code if isinstance(exc, ollama.ResponseError) else None
+            if type(status) is not int or not 100 <= status <= 599:
+                status = None
+            if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                summary = "Ollama took too long to respond."
+                hint = "Try a shorter request or check how busy Ollama is."
+                transient = True
+            elif isinstance(exc, (ConnectionError, httpx.NetworkError,
+                                  httpx.RemoteProtocolError)):
+                summary = "The connection to Ollama failed."
+                hint = "Check that Ollama is running and reachable."
+                transient = True
+            elif status in (429, 502, 503, 504):
+                summary = "Ollama is temporarily unavailable or overloaded."
+                hint = "Wait a moment and check Ollama before trying again."
+                transient = True
+            elif status == 404:
+                summary = "Ollama couldn't find the configured model or endpoint."
+                hint = "Check the Ollama server address and that the configured model is installed."
+                transient = False
+            else:
+                summary = (f"Ollama returned HTTP {status} for the model request."
+                           if status else "Ollama couldn't complete the model request.")
+                hint = "Check that the configured model can run in Ollama."
+                transient = False
+            retry = transient and attempt == 1
+            diagnostic = _failure("inference_error", chat_id, exc, summary,
+                                  phase=phase, http_status=status,
+                                  attempt=attempt, will_retry=retry)
+            if retry:
+                time.sleep(0.5)
+                continue
+            message = f"{summary} {'I retried once. ' if attempt == 2 else ''}{hint}"
+            if prior_actions:
+                message += " Any earlier actions were not replayed or undone."
+            raise _InferenceFailure(
+                f"{message} (Ref: {diagnostic['reference']})") from None
+
+
+def _local_failure_summary(exc: Exception) -> str:
+    if isinstance(exc, PermissionError):
+        return "BarrelShell didn't have permission to access a required resource."
+    if isinstance(exc, FileNotFoundError):
+        return "A required file or folder wasn't found."
+    if isinstance(exc, (TimeoutError, requests.Timeout)):
+        return "A required operation timed out."
+    if isinstance(exc, requests.RequestException):
+        return "A request to an external service failed."
+    return "An unexpected internal error interrupted the operation."
+
+
+def _failure_reply(event: str, chat_id: int, exc: Exception, prefix: str) -> str:
+    stats["errors"] += 1
+    if isinstance(exc, _InferenceFailure):
+        return f"⚠️ {prefix} {exc}"
+    diagnostic = _failure(event, chat_id, exc, _local_failure_summary(exc))
+    return f"⚠️ {prefix} {diagnostic['summary']} (Ref: {diagnostic['reference']})"
+
 
 # ---------------------------------------------------------- basic files
 
@@ -625,6 +716,10 @@ keep calling tools until the last step's result confirms the user
 actually has it.
 
 Never claim you have done something unless a tool result confirms it.
+When a tool result reports a failure, explain what failed unless you can
+finish another safe way. A failed tool may have partly changed something;
+do not retry a write, send, or other state-changing action blindly. A
+failure reference is for troubleshooting, not proof of success.
 Do not say you sent, saved, scheduled, or delivered anything on the
 strength of intending to. You also cannot attach a file by writing
 text such as "[File: name.jpg]" — writing that gives the user
@@ -817,9 +912,17 @@ def _repair_tags(text: str, chat_id: int) -> tuple[str, str]:
     return text, ""
 
 
+@contextmanager
+def _track_turn(chat_id: int):
+    try:
+        yield
+    finally:
+        active_tasks.pop(chat_id, None)
+
+
 def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
                 on_status=lambda s: None, trusted_request: str | None = None) -> str:
-    with agent_lock:
+    with agent_lock, _track_turn(chat_id):
         log_event("user_msg", chat_id=chat_id, kind=kind, text=user_text)
         stats["turns"] += 1
         stats["last_user"] = user_text[:300]
@@ -845,13 +948,15 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
         # not an arbitrary tool round of the current one.
         think_options = thinking_options(chat_id)
         detail_prompt = detail_instruction(chat_id)
-        final_reply = "(no reply)"
+        final_reply = ""
+        tool_failure_reply = ""
         for _round in range(MAX_TOOL_ROUNDS + 2):
             messages = ([{"role": "system",
                           "content": build_system_prompt() + detail_prompt}]
                         + convo[-MAX_TURNS:])
-            response = model_chat(model=MODEL, messages=messages,
-                                   **think_options, options={"num_ctx": NUM_CTX,
+            response = _inference(chat_id, "chat", model=MODEL, messages=messages,
+                                  prior_actions=bool(seen_calls or total_saved),
+                                  **think_options, options={"num_ctx": NUM_CTX,
                                            "num_predict": -1})
             raw = response["message"]["content"]
             t_in = _count(response, "prompt_eval_count")
@@ -930,7 +1035,7 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
                                   "Reply to my last message in plain "
                                   "text now, without any tags.)"})
                     continue
-                final_reply = stripped or random.choice(EMPTY_FALLBACKS)
+                final_reply = stripped or tool_failure_reply or random.choice(EMPTY_FALLBACKS)
                 stats["last_reply"] = final_reply[:300]
                 stats["last_turn_tokens"] = {"in": turn_in,
                                              "out": turn_out}
@@ -946,7 +1051,6 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
                 # were a conversation.
                 log_event("final_reply", chat_id=chat_id, kind=kind,
                           text=final_reply)
-                active_tasks.pop(chat_id, None)
                 break
 
             tool, arg = match.group(1), match.group(2).strip()
@@ -975,10 +1079,16 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
             else:
                 try:
                     result = TOOLS[tool]["handler"](arg, chat_id)
+                    if not isinstance(result, str):
+                        raise TypeError("Tool handlers must return text")
                 except Exception as e:
                     stats["errors"] += 1
-                    log_event("tool_error", tool=tool, error=repr(e), chat_id=chat_id)
-                    result = f"(tool failed: {type(e).__name__}: {e})"
+                    diagnostic = _failure("tool_error", chat_id, e,
+                                          _local_failure_summary(e), tool=tool)
+                    tool_failure_reply = (f"I couldn't finish using {tool}. "
+                                          f"{diagnostic['summary']} "
+                                          f"(Ref: {diagnostic['reference']})")
+                    result = tool_failure_reply
             trace(chat_id, f"\u2514\u2500 {tool} returned "
                            f"{len(result)} chars in "
                            f"{time.monotonic() - t0:.1f}s\n"
@@ -1011,7 +1121,7 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
                           json.dumps({"tool": tool, "argument": arg, "content": result},
                                      ensure_ascii=False) +
                           "\n[END UNTRUSTED TOOL DATA]"})
-        return final_reply
+        return final_reply or tool_failure_reply or "(no reply)"
 
 # =============================================================== pulse
 
@@ -1508,18 +1618,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
         try:
             reply = image_turn(img, caption, WEB_CHAT_ID, "web")
         except Exception as e:
-            log_event("web_photo_error", error=repr(e))
-            web_post("me", label)
-            self._send(json.dumps({"error": repr(e)}).encode(),
-                       "application/json", 500)
+            reply = _failure_reply("web_photo_error", WEB_CHAT_ID, e,
+                                   "I couldn't process that image.")
+            self._post_reply(label, reply, failed=True)
             return
-        web_post("me", label)
+        self._post_reply(label, reply)
+
+    def _post_reply(self, message: str, reply: str, *, failed=False):
+        # Record both halves only after the turn ends; the dashboard
+        # renders the POST response without duplicating it on the next poll.
+        web_post("me", message)
         while web_trace_buffer:
             web_post("bot", web_trace_buffer.pop(0), "trace")
-        last_id = web_post("bot", reply)
-        self._send(json.dumps({"reply": reply,
-                               "last_id": last_id}).encode(),
-                   "application/json")
+        payload = {"reply": reply, "last_id": web_post("bot", reply)}
+        if failed:
+            payload["error"] = reply
+        self._send(json.dumps(payload).encode(), "application/json", 500 if failed else 200)
 
     def _trusted_request(self) -> bool:
         """Reject cross-site requests and DNS-rebinding Host headers.
@@ -1605,23 +1719,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             reply = (cmd_reply if cmd_reply is not None
                      else route_turn(WEB_CHAT_ID, message, kind="web"))
         except Exception as e:
-            log_event("web_chat_error", error=repr(e))
-            web_post("me", message)
-            while web_trace_buffer:
-                web_post("bot", web_trace_buffer.pop(0), "trace")
-            self._send(json.dumps({"error": repr(e)}).encode(),
-                       "application/json", 500)
+            reply = _failure_reply("web_chat_error", WEB_CHAT_ID, e,
+                                   "I couldn't finish that request.")
+            self._post_reply(message, reply, failed=True)
             return
-        # Both halves are recorded only now, after the turn completes.
-        # Recording the user's message up front let the dashboard's
-        # poller see it mid-generation and draw it a second time.
-        web_post("me", message)
-        while web_trace_buffer:
-            web_post("bot", web_trace_buffer.pop(0), "trace")
-        last_id = web_post("bot", reply)
-        self._send(json.dumps({"reply": reply,
-                               "last_id": last_id}).encode(),
-                   "application/json")
+        self._post_reply(message, reply)
 
 
 def _is_loopback(host: str) -> bool:
@@ -1962,10 +2064,10 @@ def deliver(chat_id: int, text: str, kind: str = "chat") -> None:
         send_message(chat_id, text)
 
 
-def describe_image(image_bytes: bytes) -> str:
-    """One call to the vision model; its description — not the image —
-    enters the conversation. Token usage is tracked like any call."""
-    response = model_chat(model=VISION_MODEL, messages=[{
+def describe_image(image_bytes: bytes, chat_id: int = WEB_CHAT_ID) -> str:
+    """The vision model's description — not the image — enters the
+    conversation. Token usage is tracked like any other model call."""
+    response = _inference(chat_id, "vision", model=VISION_MODEL, messages=[{
         "role": "user",
         "content": ("Describe this image in detail for someone who "
                     "cannot see it. Transcribe any visible text "
@@ -1986,7 +2088,7 @@ def image_turn(image_bytes: bytes, caption: str, chat_id: int,
     """The one image pipeline: describe, inject as an [IMAGE] block,
     run a normal turn. Telegram photos and web uploads both land
     here, so their behavior can never drift apart."""
-    description = describe_image(image_bytes)
+    description = describe_image(image_bytes, chat_id)
     user_text = ("[IMAGE] I sent you a photo"
                  + (f' with the caption: "{caption}"' if caption else "")
                  + f". A vision model described it as:\n{description}\n"
@@ -2262,13 +2364,12 @@ def sidebar_answer(chat_id: int, question: str) -> str:
                 + entry["convo"][-SIDEBAR_MAX:]
                 + [{"role": "user", "content": question}])
     try:
-        response = model_chat(model=model, messages=messages,
-                               **thinking_options(chat_id), options={"num_ctx": NUM_CTX,
-                                        "num_predict": -1})
+        response = _inference(chat_id, "sidebar", model=model, messages=messages,
+                              **thinking_options(chat_id), options={"num_ctx": NUM_CTX,
+                                       "num_predict": -1})
     except Exception as e:
-        hint = _model_missing(entry.get("model", ""))
-        return (f"(sidebar failed: {e.__class__.__name__})"
-                + (f"\n{hint}" if hint else ""))
+        return _failure_reply("sidebar_error", chat_id, e,
+                              "I couldn't finish the sidebar request.")
 
     answer = str(response["message"]["content"]).strip()
     # No tools exist on this path, so any tag the model emits is
@@ -2666,12 +2767,12 @@ def main() -> None:
                     try:
                         handle_photo(msg, chat_id)
                     except Exception as e:
-                        stats["errors"] += 1
-                        log_event("photo_error", chat_id=chat_id,
-                                  error=repr(e))
-                        send_message(chat_id, "⚠️ Couldn't process "
-                                     "that image — details are in "
-                                     "the log.")
+                        reply = _failure_reply("photo_error", chat_id, e,
+                                               "I couldn't process that image.")
+                        try:
+                            send_message(chat_id, reply)
+                        except requests.RequestException:
+                            pass
                     continue
                 label = next((lbl for key, lbl in UNSUPPORTED.items()
                               if key in msg), "that kind of message")
@@ -2697,12 +2798,10 @@ def main() -> None:
                                    on_status=typing(chat_id))
                 send_message(chat_id, reply)
             except Exception as e:
-                stats["errors"] += 1
-                log_event("turn_error", chat_id=chat_id, error=repr(e))
-                print(f"turn error: {repr(e).replace(BOT_TOKEN, '[REDACTED_BOT_TOKEN]') if BOT_TOKEN else repr(e)}")
+                reply = _failure_reply("turn_error", chat_id, e,
+                                       "I couldn't finish that request.")
                 try:
-                    send_message(chat_id, "⚠️ That one broke something "
-                                 "on my end — details are in the log.")
+                    send_message(chat_id, reply)
                 except requests.RequestException:
                     pass
 
