@@ -887,7 +887,7 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
         tool_calls = 0
         seen_calls: set[tuple[str, str]] = set()
         nudged_duplicate = False
-        nudged_format = False
+        nudged_step_format = False
         retry_note = ""
         human_request = user_text if trusted_request is None else trusted_request
         memory_authorized = kind != "pulse" and bool(SAVE_REQUEST_RE.search(human_request))
@@ -901,9 +901,9 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
         detail_prompt = detail_instruction(chat_id)
         final_reply = ""
         tool_failure_reply = ""
-        # Tool slots + final synthesis + one nudge each for a preamble,
-        # duplicate call, missing memory confirmation, and empty text.
-        for _round in range(tool_budget + 5):
+        # Each tool slot can use one format retry. Reserve final synthesis
+        # plus one turn-wide nudge each for duplicates, memory and empty text.
+        for _round in range(2 * tool_budget + 4):
             instructions = build_system_prompt() + detail_prompt + retry_note
             retry_note = ""
             if tool_calls >= tool_budget:
@@ -942,10 +942,12 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
                     final_reply += " " + tool_failure_reply
                 break
             if preambled_tool:
-                if not nudged_format:
-                    nudged_format = True
-                    trace(chat_id, "\u26a0 tool call had a preamble — asking for a standalone call")
-                    log_event("tool_format_retry", chat_id=chat_id, round=_round, tool=preambled_tool)
+                if not nudged_step_format:
+                    nudged_step_format = True
+                    trace(chat_id, "\u26a0 tool call had a preamble — asking for a standalone call "
+                                   f"(step {tool_calls + 1}/{tool_budget})")
+                    log_event("tool_format_retry", chat_id=chat_id, round=_round,
+                              tool=preambled_tool, tool_step=tool_calls + 1)
                     retry_note = ("\n\nYour previous reply appeared to mix an explanation with a tool call. "
                                   "The call did not run. If the user asked you to perform an action and "
                                   "you still need a tool, reissue one matching tool tag by itself, with "
@@ -1044,6 +1046,7 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
             seen_calls.add(call)
             convo.append({"role": "assistant", "content": f"<{tool}>{arg}</{tool}>"})
             tool_calls += 1
+            nudged_step_format = False  # only a new tool slot opens the next retry
             stats["tools"][tool] = stats["tools"].get(tool, 0) + 1
             active_tasks[chat_id].update(round=tool_calls, last_tool=tool)
             on_status(f"{tool}: {arg}")
