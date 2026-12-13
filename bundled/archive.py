@@ -26,6 +26,7 @@ _ENTRY_START = re.compile(r"^(- \[\d{4}-\d{2}-\d{2}\])(?=\s|$)", re.M)
 _PREVIEWS: dict[int, tuple[str, float, bytes, tuple[int, ...]]] = {}
 _PRUNE_USAGE = ("Use /archive prune <phrase> to preview matching topic summaries. "
                 "Nothing is removed until you use the confirmation command in the preview.")
+_COMMAND_USAGE = "Read with /archive recent [N] or /archive search <phrase>. " + _PRUNE_USAGE
 _TOOL_USAGE = "use gather, save | summary, recent [N], or search | words"
 
 
@@ -181,11 +182,15 @@ def _search(query: str) -> str:
 def archive_command(arg: str, chat_id: int) -> str:
     """Human-only slash command. Never exposed through the skill handler."""
     verb, _, value = arg.strip().partition(" ")
-    value = value.strip()
-    # Share the same lock as tool turns: save cannot race a confirmation.
+    verb, value = verb.lower(), value.strip()
+    # Share the same lock as tool turns: save cannot race a read or confirmation.
     with core.agent_lock:
         try:
-            if verb.lower() == "prune":
+            if verb == "recent":
+                return _recent(value)
+            if verb == "search":
+                return _search(value) if value else "Use /archive search <phrase>."
+            if verb == "prune":
                 _PREVIEWS.pop(chat_id, None)
                 if not value:
                     return _PRUNE_USAGE
@@ -206,7 +211,7 @@ def archive_command(arg: str, chat_id: int) -> str:
                 return (f"Preview: {len(matches)} archive entr{'y' if len(matches) == 1 else 'ies'} "
                         f"would be removed. The raw transcript will not change.\n\n{preview}\n\n"
                         f"To remove these entries, send /archive confirm {code} within 5 minutes.")
-            if verb.lower() == "confirm":
+            if verb == "confirm":
                 pending = _PREVIEWS.get(chat_id)
                 if not pending or pending[0] != value:
                     return "No matching archive preview in this chat. Nothing was removed. " + _PRUNE_USAGE
@@ -224,7 +229,7 @@ def archive_command(arg: str, chat_id: int) -> str:
                         "The raw transcript and archive progress were not changed.")
         except (OSError, UnicodeError) as exc:
             return core._failure_reply("archive_command_error", chat_id, exc, "I couldn't finish the archive command.")
-    return _PRUNE_USAGE
+    return _COMMAND_USAGE
 
 
 def archive(arg: str, chat_id: int) -> str:
