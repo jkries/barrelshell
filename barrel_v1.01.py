@@ -922,9 +922,11 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
         detail_prompt = detail_instruction(chat_id)
         final_reply = ""
         tool_failure_reply = ""
-        # Each tool slot can use one format retry. Reserve final synthesis
-        # plus one turn-wide nudge each for duplicates, memory and empty text.
-        for _round in range(2 * tool_budget + 4):
+        format_synthesis = False
+        # Each tool slot can use one format retry. Reserve final synthesis,
+        # one turn-wide nudge each for duplicates, memory and empty text,
+        # and one tool-free response after repeated format rejection.
+        for _round in range(2 * tool_budget + 5):
             instructions = build_system_prompt() + detail_prompt + retry_note
             retry_note = ""
             if tool_calls >= tool_budget:
@@ -932,10 +934,15 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
                                  "Give a final answer now, based on confirmed results. "
                                  "Be clear about anything you did not complete. Do not request another tool.")
             messages = ([{"role": "system", "content": instructions}] + convo[-MAX_TURNS:])
-            response = _inference(chat_id, "chat", model=MODEL, messages=messages,
-                                  prior_actions=bool(seen_calls or total_saved),
-                                  **think_options, options={"num_ctx": NUM_CTX,
-                                           "num_predict": -1})
+            try:
+                response = _inference(chat_id, "chat", model=MODEL, messages=messages,
+                                      prior_actions=bool(seen_calls or total_saved),
+                                      **think_options, options={"num_ctx": NUM_CTX,
+                                               "num_predict": -1})
+            except _InferenceFailure:
+                if format_synthesis:
+                    break  # Keep the existing rejection message; no actions were replayed.
+                raise
             raw = response["message"]["content"]
             t_in = _count(response, "prompt_eval_count")
             t_out = _count(response, "eval_count")
@@ -948,6 +955,15 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
                 stats["last_tps"] = round(t_out / (eval_ns / 1e9), 1)
             log_event("model_reply", chat_id=chat_id, round=_round,
                       raw=raw, tokens_in=t_in, tokens_out=t_out)
+            if format_synthesis:
+                # This is a terminal answer-only round, not another chance
+                # to dispatch tools or write memory, even if slots remain.
+                answer = raw.strip()
+                if (answer and not TOOL_RE.search(answer) and not _TOOL_WRAPPER_RE.search(answer)
+                        and not _PULSE_ADD_RE.search(answer) and not REMEMBER_RE.search(answer)
+                        and _tool_before_answer(answer)[0] is None):
+                    final_reply = answer
+                break
             # Inspect the raw reply. Removing tags first could turn prose
             # or multiple actions into what looks like a standalone call.
             call = _parse_tool_call(raw)
@@ -993,6 +1009,15 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
                     final_reply = (f"I didn't run the {mixed_tool} tool: I couldn't format the call on its own.")
                 if tool_failure_reply:
                     final_reply += " " + tool_failure_reply
+                if tool_calls and kind != "pulse":
+                    format_synthesis = True
+                    retry_note = (f"\n\nThe follow-up {mixed_tool} call did not run. Tools and memory writes "
+                                  "are unavailable for this final reply. Respond to the latest human "
+                                  "message in plain text. If it was a conversational comment, reply "
+                                  "naturally. Use only confirmed results from this turn for claims "
+                                  "about work done, and say if anything the user requested remains "
+                                  "unfinished. Do not emit any tags or claim the blocked call ran.")
+                    continue
                 break
             if call is None:
                 stripped, n_saved = save_history(reply_text, authorized=memory_authorized)
