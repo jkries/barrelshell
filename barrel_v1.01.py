@@ -845,6 +845,19 @@ def _parse_tool_call(text: str) -> tuple[str, str] | None:
     return tool, arg.strip()
 
 
+def _tool_after_preamble(text: str) -> str | None:
+    """Spot a likely formatting mistake, not an executable call."""
+    preamble, _, last_line = text.rstrip().rpartition("\n")
+    if not preamble.strip() or not last_line.startswith("<"):
+        return None  # excludes quoted, indented, and inline examples
+    if ("```" in preamble or "~~~" in preamble
+            or re.search(r"</?[a-zA-Z0-9_]+(?:[\s/>])", preamble)
+            or re.search(r"\b(?:example|literal|syntax|sample|illustration)\b", preamble, re.I)):
+        return None  # not a simple preamble followed by a single call
+    call = _parse_tool_call(last_line)
+    return call[0] if call else None
+
+
 @contextmanager
 def _track_turn(chat_id: int):
     try:
@@ -874,6 +887,7 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
         tool_calls = 0
         seen_calls: set[tuple[str, str]] = set()
         nudged_duplicate = False
+        nudged_format = False
         retry_note = ""
         human_request = user_text if trusted_request is None else trusted_request
         memory_authorized = kind != "pulse" and bool(SAVE_REQUEST_RE.search(human_request))
@@ -887,9 +901,9 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
         detail_prompt = detail_instruction(chat_id)
         final_reply = ""
         tool_failure_reply = ""
-        # Tool slots + final synthesis + at most one nudge each for
-        # duplicate calls, missing memory confirmation, and empty text.
-        for _round in range(tool_budget + 4):
+        # Tool slots + final synthesis + one nudge each for a preamble,
+        # duplicate call, missing memory confirmation, and empty text.
+        for _round in range(tool_budget + 5):
             instructions = build_system_prompt() + detail_prompt + retry_note
             retry_note = ""
             if tool_calls >= tool_budget:
@@ -916,6 +930,32 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
             # Inspect the raw reply. Removing tags first could turn prose
             # or multiple actions into what looks like a standalone call.
             call = _parse_tool_call(raw)
+            preambled_tool = _tool_after_preamble(raw) if call is None else None
+            requested_tool = call[0] if call else preambled_tool
+            if requested_tool and tool_calls >= tool_budget:
+                log_event("tool_budget_exhausted", chat_id=chat_id, kind=kind,
+                          used=tool_calls, limit=tool_budget, blocked_tool=requested_tool)
+                limit_note = (f"I reached this turn's {tool_budget}-tool limit."
+                              if tool_budget else "Tools are disabled for this turn.")
+                final_reply = f"{limit_note} I didn't run the next tool ({requested_tool})."
+                if tool_failure_reply:
+                    final_reply += " " + tool_failure_reply
+                break
+            if preambled_tool:
+                if not nudged_format:
+                    nudged_format = True
+                    trace(chat_id, "\u26a0 tool call had a preamble — asking for a standalone call")
+                    log_event("tool_format_retry", chat_id=chat_id, round=_round, tool=preambled_tool)
+                    retry_note = ("\n\nYour previous reply appeared to mix an explanation with a tool call. "
+                                  "The call did not run. If the user asked you to perform an action and "
+                                  "you still need a tool, reissue one matching tool tag by itself, with "
+                                  "no preamble or Markdown. If it was only an example or no tool is needed, "
+                                  "answer normally and don't claim that call ran.")
+                    continue
+                final_reply = (f"I didn't run the {preambled_tool} tool: I couldn't format the call on its own.")
+                if tool_failure_reply:
+                    final_reply += " " + tool_failure_reply
+                break
             if call is None:
                 stripped, n_saved = save_history(raw, authorized=memory_authorized)
                 total_saved += n_saved
@@ -988,15 +1028,6 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
                 break
 
             tool, arg = call
-            if tool_calls >= tool_budget:
-                log_event("tool_budget_exhausted", chat_id=chat_id, kind=kind,
-                          used=tool_calls, limit=tool_budget, blocked_tool=tool)
-                limit_note = (f"I reached this turn's {tool_budget}-tool limit."
-                              if tool_budget else "Tools are disabled for this turn.")
-                final_reply = f"{limit_note} I didn't run the next tool ({tool})."
-                if tool_failure_reply:
-                    final_reply += " " + tool_failure_reply
-                break
             # Case can matter in paths, URLs and content. Don't re-execute
             # exact duplicates or count a duplicate as a tool call.
             if call in seen_calls:
