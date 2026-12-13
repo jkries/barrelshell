@@ -17,7 +17,7 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 :loop
-.venv\Scripts\python.exe barrel_v1.py >> service.log 2>&1
+.venv\Scripts\python.exe barrel_v1.01.py >> service.log 2>&1
 echo [%date% %time%] BarrelShell exited (code %errorlevel%), restarting in 10s >> service.log
 timeout /t 10 /nobreak >nul
 goto loop
