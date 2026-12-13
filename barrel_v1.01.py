@@ -977,13 +977,20 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
                                    f"(step {tool_calls + 1}/{tool_budget})")
                     log_event("tool_format_retry", chat_id=chat_id, round=_round,
                               tool=mixed_tool, tool_step=tool_calls + 1)
-                    retry_note = ("\n\nYour previous reply appeared to mix an explanation with a tool call. "
-                                  "The call did not run. If the user asked you to perform an action and "
-                                  "you still need a tool, reissue one matching tool tag by itself, with "
-                                  "no preamble or Markdown. If it was only an example or no tool is needed, "
-                                  "answer normally and don't claim that call ran.")
+                    retry_note = (f"\n\nYour previous reply mixed prose with a {mixed_tool} call. "
+                                  f"The call did not run. If you still need that call, write "
+                                  f"<{mixed_tool}>ARGUMENT</{mixed_tool}> by itself, replacing ARGUMENT "
+                                  "with the actual tool command. Do not include a greeting, explanation, "
+                                  "backticks, or a closing remark. If it was only an example or no tool "
+                                  "is needed, answer normally and don't claim that call ran.")
                     continue
-                final_reply = (f"I didn't run the {mixed_tool} tool: I couldn't format the call on its own.")
+                log_event("tool_format_rejected", chat_id=chat_id, kind=kind, round=_round,
+                          tool=mixed_tool, tool_step=tool_calls + 1, prior_tool_calls=tool_calls)
+                if tool_calls:
+                    final_reply = (f"I didn't run the next tool call ({mixed_tool}) because it wasn't on its own. "
+                                   "Earlier tool calls were not undone.")
+                else:
+                    final_reply = (f"I didn't run the {mixed_tool} tool: I couldn't format the call on its own.")
                 if tool_failure_reply:
                     final_reply += " " + tool_failure_reply
                 break
