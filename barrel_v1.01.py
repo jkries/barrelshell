@@ -41,6 +41,7 @@ import time
 import random
 from contextlib import contextmanager
 from datetime import datetime, date, timedelta
+from hashlib import sha256
 from traceback import walk_tb
 from uuid import uuid4
 from html.parser import HTMLParser
@@ -564,8 +565,8 @@ TOOLS: dict = {
                 "For temporary tasks append | expires: YYYY-MM-DD or an ISO "
                 "timestamp before </pulse>. A date expires AFTER that whole "
                 "local day. Never infer expiry from prompt text. "
-                "To remove a task, list exact names then ask the human to send "
-                "/pulse remove NAME. Only the human can remove tasks directly.",
+                "To remove a task, ask the human to use /pulse list then "
+                "/pulse remove #N, or /pulse remove NAME. Only humans can remove tasks.",
     },
     "status": {
         "handler": run_status,
@@ -1150,32 +1151,53 @@ def task_is_due(task: dict, state: dict, now: datetime,
     return False  # @reboot is handled only on startup
 
 
+def _parse_pulse_text(content: str) -> list[dict]:
+    tasks, problems = pulse_format.parse(content)
+    for problem in problems:
+        _pulse_warn(problem)
+    pulse_problems[:] = problems  # resolved warnings must disappear
+    return tasks
+
+
 def parse_pulse() -> list[dict]:
     with pulse_format.LOCK:
-        tasks, problems = pulse_format.parse(pulse_format.read_text(PULSE_FILE))
-        for problem in problems:
-            _pulse_warn(problem)
-        pulse_problems[:] = problems  # resolved warnings must disappear
-        return tasks
+        return _parse_pulse_text(pulse_format.read_text(PULSE_FILE))
 
 
-def list_pulse_tasks() -> str:
+# Only a human list command establishes a selection, for that chat alone.
+_pulse_lists: dict[int, tuple[str, dict[str, str]]] = {}
+
+
+def _pulse_list_revision(content: str, pending: dict) -> str:
+    return sha256(json.dumps([content, pending], sort_keys=True).encode()).hexdigest()
+
+
+def list_pulse_tasks(chat_id: int | None = None) -> str:
     now = datetime.now()
     with pulse_format.LOCK:
-        tasks = parse_pulse()
+        content = pulse_format.read_text(PULSE_FILE)
+        tasks = _parse_pulse_text(content)
         pending = _load_pulse_pending()
-        lines = []
+        entries = []
         for task in tasks:
             expires = f"; expires {task['expires']}" if task.get("expires") else ""
             status = "expired; awaiting cleanup" if pulse_format.expired(task, now) else "active"
-            lines.append(f"- {task['name']}: {task['cron']}{expires} [{status}]")
+            entries.append((task['name'], f"{task['cron']}{expires} [{status}]"))
         for name, task in pending.items():
             if isinstance(task, dict):
                 expires = f"; expires {task['expires']}" if task.get("expires") else ""
-                lines.append(f"- {name}: {task.get('cron', '?')}{expires} [PENDING /approve {name}]")
+                entries.append((name, f"{task.get('cron', '?')}{expires} [PENDING /approve {name}]"))
+        if chat_id is None:
+            lines = [f"- {name}: {detail}" for name, detail in entries]
+            remove_usage = "/pulse remove <exact-name>"
+        else:
+            numbered = {f"#{i}": name for i, (name, _) in enumerate(entries, 1)}
+            _pulse_lists[chat_id] = (_pulse_list_revision(content, pending), numbered)
+            lines = [f"#{i} {name}: {detail}" for i, (name, detail) in enumerate(entries, 1)]
+            remove_usage = "/pulse remove #N (e.g. /pulse remove #2) or /pulse remove <exact-name>"
         lines += [f"Warning: {p}" for p in pulse_problems]
     summary = "\n".join(lines) or "(no pulse tasks)"
-    return summary + "\nManage: /pulse remove <exact-name> | /pulse cleanup"
+    return f"{summary}\nManage: {remove_usage} | /pulse cleanup"
 
 
 def cleanup_expired_pulse(now=None) -> list[str]:
@@ -2107,7 +2129,6 @@ def show_progress() -> str:
 
 COMMANDS = {
     "/history": lambda: read_file(HISTORY_FILE, "(no history yet)"),
-    "/pulse": list_pulse_tasks,
     "/reminders": lambda: "\n".join(
         f"{r['due']}: {r['message']}"
         for r in load_json(REMINDERS_FILE, []))
@@ -2179,21 +2200,34 @@ def reject_pending(name: str) -> str:
     return f"Rejected and discarded '{name}'."
 
 
-def remove_pulse_task(name: str) -> str:
-    """Human-only exact-name removal of active/pending tasks and their state."""
+def remove_pulse_task(name: str, chat_id: int = 0) -> str:
+    """Human-only removal by exact name or a number from this chat's last list."""
     name = name.strip()
     if not name:
-        return 'Use /pulse remove <exact-name> (or /pulse_remove <exact-name>).\n' + list_pulse_tasks()
+        return 'Use /pulse remove #N or /pulse remove <exact-name>.\n' + list_pulse_tasks(chat_id)
+    numbered = re.fullmatch(r"#[0-9]+", name) is not None
     with pulse_format.LOCK:
         content = pulse_format.read_text(PULSE_FILE)
+        pending = _load_pulse_pending()
+        if numbered:
+            selection = _pulse_lists.get(chat_id)
+            if selection is None:
+                return 'Use /pulse list in this chat before removing a task by number.'
+            revision, choices = selection
+            if revision != _pulse_list_revision(content, pending):
+                return 'The Pulse list changed. Nothing was removed. Run /pulse list again.'
+            if name not in choices:
+                return f'{name} is not in your last Pulse list. Run /pulse list to see the available numbers.'
+            name = choices[name]
         try:
             new_content, removed = pulse_format.remove_sections(content, [name])
         except ValueError as e:
             return f"Not removed: {e}."
-        pending = _load_pulse_pending()
         pending_names = [n for n in pending if n.casefold() == name.casefold()]
         if len(pending_names) > 1:
             return 'Not removed: duplicate pending task names; resolve them manually.'
+        if numbered and removed and pending_names:
+            return 'Not removed: both an active task and a pending proposal have that name. Resolve the duplicate first.'
         if not removed and not pending_names:
             return f"No task named '{name}'. Use /pulse list for exact names."
         if removed:
@@ -2213,16 +2247,16 @@ def remove_pulse_task(name: str) -> str:
     return f"Removed pulse task '{name}' and its saved scheduling state.{note}"
 
 
-def pulse_command(arg: str) -> str:
+def pulse_command(arg: str, chat_id: int = 0) -> str:
     verb, _, rest = arg.strip().partition(' ')
     if not verb or (verb.lower() == 'list' and not rest.strip()):
-        return list_pulse_tasks()
+        return list_pulse_tasks(chat_id)
     if verb.lower() in ('remove', 'delete'):
-        return remove_pulse_task(rest)
+        return remove_pulse_task(rest, chat_id)
     if verb.lower() == 'cleanup' and not rest.strip():
         removed = cleanup_expired_pulse()
         return 'Removed expired/completed tasks: ' + ', '.join(removed) if removed else 'No expired/completed pulse tasks to remove.'
-    return 'Use /pulse list, /pulse remove <exact-name>, or /pulse cleanup.'
+    return 'Use /pulse list, /pulse remove #N, /pulse remove <exact-name>, or /pulse cleanup.'
 
 
 SIDEBARS_FILE = "sidebars.md"
@@ -2501,14 +2535,14 @@ def cancel_project(name: str) -> str:
 PREFIX_COMMANDS = {
     "/approve": approve_pending,
     "/reject": reject_pending,
-    "/pulse_remove": remove_pulse_task,
-    "/pulse": pulse_command,
     "/cancel_project": cancel_project,
 }
 
 # Prefix commands that need to know WHICH chat they're in — sidebar
 # state is per-chat, so these can't use the plain table above.
 PREFIX_COMMANDS_CHAT = {
+    "/pulse_remove": remove_pulse_task,
+    "/pulse": pulse_command,
     "/ask": ask_clean,
     "/sidebar": toggle_sidebar,
     "/think": set_thinking,
