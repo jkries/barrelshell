@@ -873,7 +873,7 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
         tool_calls = 0
         seen_calls: set[tuple[str, str]] = set()
         nudged_duplicate = False
-        duplicate_note = ""
+        retry_note = ""
         human_request = user_text if trusted_request is None else trusted_request
         memory_authorized = kind != "pulse" and bool(SAVE_REQUEST_RE.search(human_request))
         total_saved = 0
@@ -889,8 +889,8 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
         # Tool slots + final synthesis + at most one nudge each for
         # duplicate calls, missing memory confirmation, and empty text.
         for _round in range(tool_budget + 4):
-            instructions = build_system_prompt() + detail_prompt + duplicate_note
-            duplicate_note = ""
+            instructions = build_system_prompt() + detail_prompt + retry_note
+            retry_note = ""
             if tool_calls >= tool_budget:
                 instructions += (f"\n\nNo tool calls remain for this turn ({tool_calls}/{tool_budget} used). "
                                  "Give a final answer now, based on confirmed results. "
@@ -961,16 +961,19 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
                     log_event("save_forced", chat_id=chat_id,
                               text=user_text[:200])
                 if not stripped and not retried_empty:
-                    # One silent retry: nudge the model instead of
-                    # shrugging at the user.
                     retried_empty = True
-                    trace(chat_id, "\u26a0 empty reply — retrying")
+                    remaining = tool_budget - tool_calls
+                    trace(chat_id, f"\u26a0 empty reply — retrying ({remaining} tool slots left)")
                     log_event("empty_reply_retry", chat_id=chat_id,
-                              round=_round)
-                    convo.append({"role": "user", "content":
-                                  "(Your previous reply was empty. "
-                                  "Reply to my last message in plain "
-                                  "text now, without any tags.)"})
+                              round=_round, tool_calls_remaining=remaining)
+                    if remaining:
+                        retry_note = (f"\n\nYour previous reply was empty. The tool limit has not been reached: "
+                                      f"{remaining} tool slot(s) remain. Continue the user's unfinished work "
+                                      "with the next tool call if needed, or give a final answer. "
+                                      "Use the results you already have; do not repeat completed calls.")
+                    else:
+                        retry_note = ("\n\nYour previous reply was empty. Give a plain-text summary "
+                                      "of what actually finished and what didn't. Do not call another tool.")
                     continue
                 if not stripped and tool_calls and tool_calls >= tool_budget:
                     log_event("tool_budget_exhausted", chat_id=chat_id, kind=kind,
@@ -998,8 +1001,8 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
             if call in seen_calls:
                 if not nudged_duplicate:
                     nudged_duplicate = True
-                    duplicate_note = ("\n\nAn identical tool call was not repeated. Answer using "
-                                      "the results already returned, or choose a different call.")
+                    retry_note = ("\n\nAn identical tool call was not repeated. Answer using "
+                                  "the results already returned, or choose a different call.")
                     continue
                 final_reply = (f"I stopped because I kept requesting the same tool call ({tool}). "
                                "I didn't repeat it.")
