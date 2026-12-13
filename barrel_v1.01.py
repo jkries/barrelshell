@@ -710,8 +710,9 @@ To call a tool, make your entire reply exactly ONE matching tool tag,
 with no surrounding prose, Markdown, or other tags outside the call.
 Write <toolname>argument</toolname> directly, e.g. <calc>2+2</calc>.
 The result will be provided; then answer the user or use another tool
-if needed. For a literal example, use backticks or a code block so it
-is not mistaken for a call.
+if needed. Use only tools listed above; do not invent tool names or
+include raw call tags in a user-facing answer. For a literal example,
+use backticks or a code block so it is not mistaken for a call.
 
 Multi-step requests: finish every step before replying. A request
 like "find X and send it to me" is not done when you have found it —
@@ -819,6 +820,7 @@ EMPTY_FALLBACKS = [
 
 _TOOL_WRAPPER_RE = re.compile(r"<tool>\s*([a-z0-9_]+)\s*(?:\|\s*(.*?))?</tool>", re.DOTALL)
 _PULSE_ADD_RE = re.compile(r"<add>(.*?)</add>", re.DOTALL)
+_UNKNOWN_CALL_LINE_RE = re.compile(r"<([a-z][a-z0-9]*(?:_[a-z0-9]+)+)>[^<>]*</\1>")
 
 
 def _parse_tool_call(text: str) -> tuple[str, str] | None:
@@ -856,6 +858,25 @@ def _tool_after_preamble(text: str) -> str | None:
         return None  # not a simple preamble followed by a single call
     call = _parse_tool_call(last_line)
     return call[0] if call else None
+
+
+def _tool_before_answer(text: str) -> tuple[str | None, str]:
+    """Detect a bare leading call before prose; leave quoted examples alone.
+
+    Recognize unknown snake_case names (not ordinary HTML) only in this
+    narrow shape. Never use the returned text to dispatch a tool.
+    """
+    first, _, rest = text.lstrip("\r\n").partition("\n")
+    answer = rest.lstrip()
+    if answer.startswith(("<", "`", "~", ">")):
+        return None, text  # multiple tags or quoted markup, not a simple answer
+    first = first.rstrip()
+    if first.startswith("<"):
+        if answer and (call := _parse_tool_call(first)):
+            return call[0], answer
+        if (unknown := _UNKNOWN_CALL_LINE_RE.fullmatch(first)) and unknown[1] not in TOOLS:
+            return unknown[1], answer
+    return None, text
 
 
 @contextmanager
@@ -930,8 +951,16 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
             # Inspect the raw reply. Removing tags first could turn prose
             # or multiple actions into what looks like a standalone call.
             call = _parse_tool_call(raw)
-            preambled_tool = _tool_after_preamble(raw) if call is None else None
-            requested_tool = call[0] if call else preambled_tool
+            reply_text = raw
+            mixed_tool = None
+            if call is None:
+                leading_tool, answer = _tool_before_answer(raw)
+                if leading_tool and leading_tool not in TOOLS:
+                    log_event("unrecognized_tool_tag", chat_id=chat_id, round=_round, tool=leading_tool)
+                    reply_text = answer
+                else:
+                    mixed_tool = leading_tool or _tool_after_preamble(raw)
+            requested_tool = call[0] if call else mixed_tool
             if requested_tool and tool_calls >= tool_budget:
                 log_event("tool_budget_exhausted", chat_id=chat_id, kind=kind,
                           used=tool_calls, limit=tool_budget, blocked_tool=requested_tool)
@@ -941,25 +970,25 @@ def handle_turn(chat_id: int, user_text: str, kind: str = "chat",
                 if tool_failure_reply:
                     final_reply += " " + tool_failure_reply
                 break
-            if preambled_tool:
+            if mixed_tool:
                 if not nudged_step_format:
                     nudged_step_format = True
-                    trace(chat_id, "\u26a0 tool call had a preamble — asking for a standalone call "
+                    trace(chat_id, "\u26a0 tool call mixed with prose — asking for a standalone call "
                                    f"(step {tool_calls + 1}/{tool_budget})")
                     log_event("tool_format_retry", chat_id=chat_id, round=_round,
-                              tool=preambled_tool, tool_step=tool_calls + 1)
+                              tool=mixed_tool, tool_step=tool_calls + 1)
                     retry_note = ("\n\nYour previous reply appeared to mix an explanation with a tool call. "
                                   "The call did not run. If the user asked you to perform an action and "
                                   "you still need a tool, reissue one matching tool tag by itself, with "
                                   "no preamble or Markdown. If it was only an example or no tool is needed, "
                                   "answer normally and don't claim that call ran.")
                     continue
-                final_reply = (f"I didn't run the {preambled_tool} tool: I couldn't format the call on its own.")
+                final_reply = (f"I didn't run the {mixed_tool} tool: I couldn't format the call on its own.")
                 if tool_failure_reply:
                     final_reply += " " + tool_failure_reply
                 break
             if call is None:
-                stripped, n_saved = save_history(raw, authorized=memory_authorized)
+                stripped, n_saved = save_history(reply_text, authorized=memory_authorized)
                 total_saved += n_saved
                 stats["facts_saved"] += n_saved
                 if n_saved:
@@ -2566,6 +2595,13 @@ def cancel_project(name: str) -> str:
             f"files it already created are still in the workspace.")
 
 
+def archive_command(arg: str, chat_id: int) -> str:
+    # Route directly to the bundled human command, never through the model
+    # tool registry (which may contain a user override).
+    from bundled.archive import archive_command as manage_archive
+    return manage_archive(arg, chat_id)
+
+
 PREFIX_COMMANDS = {
     "/approve": approve_pending,
     "/reject": reject_pending,
@@ -2577,6 +2613,7 @@ PREFIX_COMMANDS = {
 PREFIX_COMMANDS_CHAT = {
     "/pulse_remove": remove_pulse_task,
     "/pulse": pulse_command,
+    "/archive": archive_command,
     "/ask": ask_clean,
     "/sidebar": toggle_sidebar,
     "/think": set_thinking,

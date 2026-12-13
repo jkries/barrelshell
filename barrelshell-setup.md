@@ -146,6 +146,14 @@ Created automatically:
   workspace/            the ONLY folder the file skill can touch
 ```
 
+**Pruning topic summaries (1.01 test build).** In Telegram or the dashboard,
+use `/archive prune project name` to preview every summary containing that
+phrase (case-insensitive). To delete exactly those entries, send the displayed
+`/archive confirm CODE` in the same chat within five minutes. If the archive
+has changed, preview again. This removes summaries from `archives.md` only;
+it does not delete conversations or reset archive progress. Kit and scheduled
+tasks cannot confirm the deletion for you.
+
 ## 2b. Configuration and drop-in skills
 
 Two things survive every update to the main script because they live
